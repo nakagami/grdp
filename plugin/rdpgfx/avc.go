@@ -248,7 +248,6 @@ func firstNALType(data []byte) byte {
 	return 0xFF
 }
 
-
 // decoded frame plus the dirty rectangle list reported in the AVC420 stream
 // header (in decoded-frame coordinates).  When regions is non-empty callers
 // can blit only those regions instead of the whole frame, which dramatically
@@ -1178,6 +1177,7 @@ func isAVC444YPlaneChromaBlank(yp *avc444YPlane) bool {
 //	cachedU/cachedV      – Cb/Cr from stream1, half-res (stride=uvStride=(w+1)/2)
 //	i420aux              – I420 output from decoding stream2
 //	fullRange            – true for PC-range [0-255], false for video [16-235]
+//
 // maxConvertWorkers caps the number of goroutines used to parallelise the
 // per-row YCbCr→BGRA conversions.  Beyond ~8 workers the conversion is limited
 // by memory bandwidth rather than CPU, so additional workers only add
@@ -1653,7 +1653,7 @@ func (g *GfxHandler) decodeAVC444LC2(stream2 *avc420Stream, destW, destH int) (d
 		const keyframeRequestInterval = 2 * time.Second
 		if g.onKeyframeRequest != nil && time.Since(g.lastKeyframeRequest) >= keyframeRequestInterval {
 			g.lastKeyframeRequest = time.Now()
-			go g.onKeyframeRequest()
+			g.fireKeyframeRequest()
 		}
 		return
 	}
@@ -1907,7 +1907,7 @@ func (g *GfxHandler) requestKeyframe() {
 		return
 	}
 	g.lastKeyframeRequest = time.Now()
-	go g.onKeyframeRequest()
+	g.fireKeyframeRequest()
 }
 
 // maybeRequestKeyframe sends a keyframe request to the server when either
@@ -1957,7 +1957,7 @@ func (g *GfxHandler) maybeRequestKeyframe() {
 		return
 	}
 	g.lastKeyframeRequest = time.Now()
-	go g.onKeyframeRequest()
+	g.fireKeyframeRequest()
 }
 
 // maybeNotifyDecoderBroken is called whenever the H.264 decoder returns a
@@ -1973,6 +1973,18 @@ func (g *GfxHandler) maybeNotifyDecoderBroken() {
 		return
 	}
 	reason := g.h264dec.BrokenReason()
+	if reason == H264BrokenReasonHWStall {
+		// Recreating VideoToolbox in the same RDP graphics stream cannot resume
+		// without an IDR. Windows keeps sending P-frames and ForceRefresh does
+		// not reliably produce a new AVC444 stream1 IDR, so the existing soft
+		// reset waits until its full timeout with a frozen picture. Preserve
+		// hardware decoding performance by starting a fresh RDP graphics
+		// pipeline immediately; its initial IDR lets VideoToolbox resume.
+		slog.Debug("H.264: escalating VideoToolbox stall directly to reconnect")
+		g.decoderBrokenNotified = true
+		g.fireDecoderBroken()
+		return
+	}
 	if reason == H264BrokenReasonNoIDR && g.h264dec.LastReceiveTime().IsZero() {
 		// The H.264 decoder's keyframe-wait timer fired, but the decoder has
 		// never received any data (LastReceiveTime is zero).  This means the
@@ -2025,9 +2037,7 @@ func (g *GfxHandler) maybeNotifyDecoderBroken() {
 		slog.Debug("H.264: escalating to reconnect after no-IDR soft reset exhausted",
 			"reason", reason.String())
 		g.decoderBrokenNotified = true
-		if g.onDecoderBroken != nil {
-			go g.onDecoderBroken()
-		}
+		g.fireDecoderBroken()
 		return
 	}
 	if g.softResetCount < softResetLimit {
@@ -2054,9 +2064,7 @@ func (g *GfxHandler) maybeNotifyDecoderBroken() {
 	}
 	// All soft resets exhausted — escalate to full reconnect.
 	g.decoderBrokenNotified = true
-	if g.onDecoderBroken != nil {
-		go g.onDecoderBroken()
-	}
+	g.fireDecoderBroken()
 }
 
 // swFallbackDropLimit is the minimum number of consecutive dropped frames,
@@ -2097,9 +2105,7 @@ func (g *GfxHandler) trackSWFallbackDroppedFrame() {
 		g.swFallbackDroppedCount = 0
 		g.swFallbackFirstDropTime = time.Time{}
 		g.decoderBrokenNotified = true
-		if g.onDecoderBroken != nil {
-			go g.onDecoderBroken()
-		}
+		g.fireDecoderBroken()
 	}
 }
 

@@ -122,7 +122,9 @@ type RdpClient struct {
 
 	// gfxHandler is the active RDPGFX handler; nil when not connected.
 	// Stored here so closeTransport() can stop its goroutines.
-	gfxHandler *rdpgfx.GfxHandler
+	gfxHandler               *rdpgfx.GfxHandler
+	graphicsGeneration       atomic.Uint64
+	activeGraphicsGeneration atomic.Uint64
 
 	// avc444Disabled, when true, limits CAPS_ADVERTISE to v8.1 so the server
 	// uses AVC420 only.  Set via DisableAVC444() before Connect(); preserved
@@ -440,6 +442,11 @@ func (g *RdpClient) doLogin(routingToken []byte) error {
 	g.sec = sec.NewClient(g.mcs)
 	g.pdu = pdu.NewClient(g.sec)
 	g.channels = plugin.NewChannels(g.sec)
+	graphicsGeneration := g.graphicsGeneration.Add(1)
+	g.activeGraphicsGeneration.Store(graphicsGeneration)
+	isActiveGraphics := func() bool {
+		return g.activeGraphicsGeneration.Load() == graphicsGeneration
+	}
 
 	// Wire user-registered callbacks now that g.pdu is initialised.
 	// This allows callers to invoke On* methods before Login.
@@ -498,7 +505,7 @@ func (g *RdpClient) doLogin(routingToken []byte) error {
 
 	// RDPGFX (Graphics Pipeline) handler
 	gfxHandler := rdpgfx.NewGfxHandler(func(updates []rdpgfx.BitmapUpdate) {
-		if g.onBitmapPaintFn == nil {
+		if !isActiveGraphics() || g.onBitmapPaintFn == nil {
 			return
 		}
 		bs := make([]Bitmap, len(updates))
@@ -517,29 +524,52 @@ func (g *RdpClient) doLogin(routingToken []byte) error {
 		g.onBitmapPaintFn(bs)
 	})
 	gfxHandler.SetDecoderBrokenCallback(func() {
+		if !isActiveGraphics() {
+			return
+		}
 		slog.Debug("H.264 decoder broken")
 		if g.onDecoderBrokenFn != nil {
 			g.onDecoderBrokenFn()
 		}
 	})
+	pduClient := g.pdu
+	gfxWidth, gfxHeight := g.width, g.height
 	gfxHandler.SetKeyframeRequestFunc(func() {
+		if !isActiveGraphics() {
+			return
+		}
 		slog.Debug("H.264: requesting keyframe via force refresh")
-		if g.pdu != nil {
+		if pduClient != nil {
 			// SendRefreshRect is silently ignored by Windows servers while
 			// an H.264 video stream is active.  Use the suppress→allow
 			// toggle (SendForceRefresh) which mstsc/FreeRDP rely on to
 			// reliably trigger a fresh IDR.  See protocol/pdu/pdu.go.
-			g.pdu.SendForceRefresh(uint16(g.width), uint16(g.height))
+			pduClient.SendForceRefresh(uint16(gfxWidth), uint16(gfxHeight))
 		}
 	})
 	if g.onH264RawFn != nil {
-		gfxHandler.SetH264RawCallback(g.onH264RawFn)
+		fn := g.onH264RawFn
+		gfxHandler.SetH264RawCallback(func(destX, destY, w, h int, isKey bool, data []byte) {
+			if isActiveGraphics() {
+				fn(destX, destY, w, h, isKey, data)
+			}
+		})
 	}
 	if g.onH264I420Fn != nil {
-		gfxHandler.SetI420Callback(g.onH264I420Fn)
+		fn := g.onH264I420Fn
+		gfxHandler.SetI420Callback(func(destX, destY, w, h int, y []byte, yStride int, u []byte, uStride int, v []byte, vStride int) {
+			if isActiveGraphics() {
+				fn(destX, destY, w, h, y, yStride, u, uStride, v, vStride)
+			}
+		})
 	}
 	if g.onH264NV12Fn != nil {
-		gfxHandler.SetNV12Callback(g.onH264NV12Fn)
+		fn := g.onH264NV12Fn
+		gfxHandler.SetNV12Callback(func(destX, destY, w, h int, y []byte, yStride int, uv []byte, uvStride int) {
+			if isActiveGraphics() {
+				fn(destX, destY, w, h, y, yStride, uv, uvStride)
+			}
+		})
 	}
 	if g.avc444Disabled {
 		gfxHandler.SetAVC444Disabled(true)
@@ -925,7 +955,8 @@ func (g *RdpClient) OnH264Raw(fn func(destX, destY, w, h int, isKey bool, data [
 // (e.g. non-YUV420P/NV12 formats), grdp falls back to OnBitmap delivery.
 // destX, destY are top-left canvas coordinates; w, h are frame dimensions.
 // The plane slices are only valid for the duration of the callback; copy them
-// if they need to be retained beyond the callback's return.
+// if they need to be retained beyond the callback's return. Graphics callbacks
+// must not block on a goroutine that calls Close or Reconnect.
 func (g *RdpClient) OnH264I420(fn func(destX, destY, w, h int, y []byte, yStride int, u []byte, uStride int, v []byte, vStride int)) *RdpClient {
 	g.onH264I420Fn = fn
 	if g.gfxHandler != nil {
@@ -942,7 +973,8 @@ func (g *RdpClient) OnH264I420(fn func(destX, destY, w, h int, y []byte, yStride
 // is unavailable for a frame, grdp falls back to OnBitmap delivery.
 // destX, destY are top-left canvas coordinates; w, h are frame dimensions.
 // The plane slices are only valid for the duration of the callback; copy them
-// if they need to be retained beyond the callback's return.
+// if they need to be retained beyond the callback's return. Graphics callbacks
+// must not block on a goroutine that calls Close or Reconnect.
 func (g *RdpClient) OnH264NV12(fn func(destX, destY, w, h int, y []byte, yStride int, uv []byte, uvStride int)) *RdpClient {
 	g.onH264NV12Fn = fn
 	if g.gfxHandler != nil {
@@ -951,12 +983,11 @@ func (g *RdpClient) OnH264NV12(fn func(destX, destY, w, h int, y []byte, yStride
 	return g
 }
 
-// OnDecoderBroken registers a callback that is invoked when the H.264 decoder
-// enters an unrecoverable state (all hard-reset attempts exhausted).  When
-// this callback is set, grdp does NOT automatically call Reconnect; the
-// application is responsible for deciding when to reconnect (e.g. via its
-// own stall watchdog).  If no callback is registered, grdp falls back to
-// the previous behaviour of reconnecting immediately.
+// OnDecoderBroken registers an asynchronous callback that is invoked when the
+// H.264 decoder enters an unrecoverable state. The callback may call Reconnect;
+// grdp waits for the old graphics decode loop before starting the new session.
+// If no callback is registered, the application is responsible for its own
+// reconnect or stall watchdog.
 func (g *RdpClient) OnDecoderBroken(f func()) *RdpClient {
 	g.onDecoderBrokenFn = f
 	return g
@@ -1372,12 +1403,17 @@ func (g *RdpClient) reregisterCallbacks() {
 
 // closeTransport closes the underlying transport and stops any active GFX handler.
 func (g *RdpClient) closeTransport() {
-	if g.gfxHandler != nil {
-		g.gfxHandler.Close()
-		g.gfxHandler = nil
+	g.activeGraphicsGeneration.Store(0)
+	gfxHandler := g.gfxHandler
+	g.gfxHandler = nil
+	if gfxHandler != nil {
+		gfxHandler.Close()
 	}
 	if g.tpkt != nil {
 		g.tpkt.Close()
+	}
+	if gfxHandler != nil && !gfxHandler.Wait(2*time.Second) {
+		slog.Warn("RDPGFX: decode loop did not stop before reconnect timeout")
 	}
 }
 

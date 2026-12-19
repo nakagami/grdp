@@ -256,6 +256,8 @@ type GfxHandler struct {
 	ackCh chan []byte
 	// doneCh is closed by Close() to signal decodeLoop and writeLoop to exit.
 	doneCh    chan struct{}
+	loopDone  chan struct{}
+	closed    atomic.Bool
 	closeOnce sync.Once
 	// onDecoderBroken is called once when the H.264 decoder becomes permanently
 	// unrecoverable (all soft resets exhausted).  The caller should reconnect
@@ -428,6 +430,7 @@ func NewGfxHandler(onBitmap func([]BitmapUpdate)) *GfxHandler {
 		decodeCh:   make(chan decodePkt, 1024),
 		ackCh:      make(chan []byte, 512),
 		doneCh:     make(chan struct{}),
+		loopDone:   make(chan struct{}),
 		watchdogCh: make(chan struct{}, 4),
 	}
 	g.h264dec = newH264DecoderWithWatchdog(g.watchdogCh)
@@ -467,10 +470,25 @@ const auxDecoderMaxIDRRetries = 5
 // defers cleanup of h264dec so it always runs after the last Decode call.
 func (g *GfxHandler) Close() {
 	g.closeOnce.Do(func() {
+		g.closed.Store(true)
 		g.stopInputWatchdog()
 		g.stopAuxDecoderBrokenTimer()
 		close(g.doneCh)
 	})
+}
+
+// Wait blocks until the decode loop has stopped, or timeout expires.
+// Decoder resource cleanup may continue after Wait returns; no more PDU
+// decoding or graphics callbacks can start once loopDone is closed.
+func (g *GfxHandler) Wait(timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-g.loopDone:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // NotifyLocalInput tells the graphics pipeline that a real local input event
@@ -654,9 +672,33 @@ func (g *GfxHandler) maybeRenegotiateCapabilities() {
 	// triggering a reconnect and permanently lose LC=2 chroma enhancement.
 	slog.Debug("H.264: aux decoder absent, server sending LC=2 — triggering reconnect")
 	g.decoderBrokenNotified = true
-	if g.onDecoderBroken != nil {
-		go g.onDecoderBroken()
+	g.fireDecoderBroken()
+}
+
+func (g *GfxHandler) fireDecoderBroken() {
+	if g.closed.Load() || g.onDecoderBroken == nil {
+		return
 	}
+	fn := g.onDecoderBroken
+	go func() {
+		if g.closed.Load() {
+			return
+		}
+		fn()
+	}()
+}
+
+func (g *GfxHandler) fireKeyframeRequest() {
+	if g.closed.Load() || g.onKeyframeRequest == nil {
+		return
+	}
+	fn := g.onKeyframeRequest
+	go func() {
+		if g.closed.Load() {
+			return
+		}
+		fn()
+	}()
 }
 
 func (g *GfxHandler) noteSuccessfulDecode() {
@@ -718,10 +760,9 @@ func (g *GfxHandler) SetSendFunc(fn func([]byte)) {
 	g.sendFn = fn
 }
 
-// SetDecoderBrokenCallback registers a function that is called once when the
-// H.264 decoder becomes permanently unrecoverable (all soft resets exhausted).
-// The callback should reconnect the RDP session so a fresh decoder can be
-// created from scratch.
+// SetDecoderBrokenCallback registers an asynchronous function that is called
+// once when the H.264 decoder becomes unrecoverable. The callback may call
+// Reconnect to create a fresh decoder and RDP graphics pipeline.
 func (g *GfxHandler) SetDecoderBrokenCallback(fn func()) {
 	g.onDecoderBroken = fn
 }
@@ -909,6 +950,9 @@ const (
 // This keeps the read goroutine free from any socket.Write calls that
 // could cause TCP deadlock when both sides try to write simultaneously.
 func (g *GfxHandler) Process(data []byte) {
+	if g.closed.Load() {
+		return
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("RDPGFX: panic in Process", "err", r)
@@ -944,6 +988,10 @@ func (g *GfxHandler) Process(data []byte) {
 	// the slice directly to the async decode goroutine.
 	pkt := decodePkt{data: decompressed, pooled: decompPooled}
 	select {
+	case <-g.doneCh:
+		if pkt.pooled {
+			releaseBitmapBuf(pkt.data)
+		}
 	case g.decodeCh <- pkt:
 	default:
 		// Channel full — video decode is dropped, but we must still
@@ -1078,32 +1126,25 @@ func (g *GfxHandler) decodeLoop() {
 			slog.Error("RDPGFX: panic in decodeLoop, restarting", "err", r)
 			select {
 			case <-g.doneCh:
-				// Shutting down — free h264dec resources on this final exit.
-				if g.h264dec != nil {
-					g.h264dec.Close()
-					g.h264dec = nil
-				}
-				if g.h264dec2 != nil {
-					g.h264dec2.Close()
-					g.h264dec2 = nil
-				}
+				close(g.loopDone)
+				g.closeDecoders()
 			default:
 				go g.decodeLoop()
 			}
 			return
 		}
-		// Normal exit triggered by doneCh being closed.
-		if g.h264dec != nil {
-			g.h264dec.Close()
-			g.h264dec = nil
-		}
-		if g.h264dec2 != nil {
-			g.h264dec2.Close()
-			g.h264dec2 = nil
-		}
+		close(g.loopDone)
+		// Decoder cleanup happens after loopDone so callers waiting for callback
+		// quiescence are not delayed by native VideoToolbox teardown.
+		g.closeDecoders()
 	}()
 	slog.Debug("RDPGFX: decodeLoop started")
 	for {
+		select {
+		case <-g.doneCh:
+			return
+		default:
+		}
 		select {
 		case <-g.doneCh:
 			return
@@ -1125,6 +1166,17 @@ func (g *GfxHandler) decodeLoop() {
 	}
 }
 
+func (g *GfxHandler) closeDecoders() {
+	if g.h264dec != nil {
+		g.h264dec.Close()
+		g.h264dec = nil
+	}
+	if g.h264dec2 != nil {
+		g.h264dec2.Close()
+		g.h264dec2 = nil
+	}
+}
+
 // skipHeavyThreshold controls when CaVideo/progressive decode is skipped.
 // When the queue has more items than this, heavy decode is skipped to drain
 // the backlog quickly.  A small threshold means we decode almost every frame
@@ -1136,9 +1188,15 @@ const skipHeavyThreshold = 16
 // acknowledgements.  Heavy CaVideo/progressive decode is skipped when
 // the queue is significantly backed up.
 func (g *GfxHandler) decodePDUs(data []byte) {
+	if g.closed.Load() {
+		return
+	}
 	skipHeavy := len(g.decodeCh) > skipHeavyThreshold
 
 	for offset := 0; offset+headerSize <= len(data); {
+		if g.closed.Load() {
+			return
+		}
 		cmdId := binary.LittleEndian.Uint16(data[offset:])
 		pduLength := binary.LittleEndian.Uint32(data[offset+4:])
 		if pduLength < uint32(headerSize) || int(pduLength) > len(data)-offset {
