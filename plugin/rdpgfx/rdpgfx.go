@@ -222,12 +222,6 @@ type GfxHandler struct {
 	rfx          *rfxDecoder
 	progressive  *rfxProgressiveDecoder
 	h264dec      H264Decoder
-	// h264dec2 is the auxiliary H.264 decoder used for AVC444v2 LC=2 chroma-upgrade
-	// frames.  It decodes stream2, which carries chroma values for positions not
-	// covered by stream1's 4:2:0 quantiser.  The decoded I420 planes are combined
-	// with the luma and chroma planes cached from the most recent LC=0/1 main-stream
-	// decode to reconstruct full 4:4:4 YUV before converting to BGRA.
-	h264dec2 H264Decoder
 	// avc444YPlane caches the luma (Y) and half-res chroma (U/V) planes from the
 	// last main-stream AVC444 decode, for use when an LC=2 chroma-upgrade frame arrives.
 	avc444YPlane avc444YPlane
@@ -276,15 +270,6 @@ type GfxHandler struct {
 	inputWatchdogMu  sync.Mutex
 	inputWatchdog    *time.Timer
 	inputWatchdogNS  int64
-	// lastLC2RecvTime records when the most recent AVC444 LC=2 frame arrived,
-	// regardless of whether it could be decoded.  Used to detect the
-	// "server sending LC=2 only, aux decoder absent" deadlock.
-	lastLC2RecvTime atomic.Int64
-	// auxDecoderBrokenTimer fires after auxDecoderBrokenTimeout when h264dec2
-	// is nil.  When it fires it signals watchdogCh so that decodeLoop can call
-	// maybeRenegotiateCapabilities and break the LC=2-only deadlock.
-	auxDecoderBrokenTimer   *time.Timer
-	auxDecoderBrokenTimerMu sync.Mutex
 	// onKeyframeRequest is called to ask the server to send a fresh IDR
 	// keyframe.  Optional: if nil, the decoder will wait for the next
 	// server-initiated keyframe.
@@ -301,74 +286,6 @@ type GfxHandler struct {
 	// consume the no-IDR recovery budget.  Reset on RESET_GRAPHICS and on a
 	// successful frame decode.
 	noIDRSoftResetCount int
-	// usingSWFallback is set after a HW stall forces a switch to software
-	// decoding.  Both h264dec and h264dec2 are created SW-only while this
-	// flag is true, avoiding repeated VideoToolbox stalls that would
-	// otherwise trigger a full RDP reconnect.
-	usingSWFallback bool
-	// swFallbackPrimed is set after a SW fallback decoder has been primed
-	// with the cached (stale) stream1 IDR.  It stays armed for the whole SW
-	// fallback window — until a genuine fresh IDR resyncs the decoder
-	// (maybeCacheStream1IDR) or RESET_GRAPHICS — so that consecutive dropped
-	// frames caused by the stale prime can be detected and escalated to a
-	// reconnect instead of producing endless green/zero-UV frames.  It is NOT
-	// cleared by a single successful decode: stale-prime corruption only
-	// appears once the following P-frames diverge from the missing reference.
-	swFallbackPrimed bool
-	// swFallbackDroppedCount counts dropped frames since the SW fallback
-	// decoder was primed.  If it exceeds swFallbackDropLimit the decoder is
-	// declared broken and onDecoderBroken is fired.
-	swFallbackDroppedCount int
-	// swFallbackFirstDropTime records when the current run of consecutive
-	// stale-prime drops started.  It bounds how long corruption may persist
-	// before escalating to a reconnect, giving the ForceRefresh resync IDR a
-	// chance to heal the picture first.  Reset whenever a clean frame decodes.
-	swFallbackFirstDropTime time.Time
-	// lc2EverDecoded is set to true after the first successful AVC444 LC=2
-	// chroma-upgrade decode.  maybeRenegotiateCapabilities uses this to
-	// distinguish "LC=2 was working and then broke" (reconnect needed) from
-	// "LC=2 never worked this session" (server may not support stream2 priming;
-	// gracefully degrade to LC=0 only without reconnecting).
-	lc2EverDecoded bool
-	// auxDecoderNoIDRRetries counts how many times maybeRenegotiateCapabilities
-	// has been called in the "stream2EverSeen but lc2EverDecoded=false" case
-	// this session.  Each attempt sends a ForceRefresh; after
-	// auxDecoderMaxIDRRetries consecutive attempts the session degrades to LC=0
-	// only (no reconnect — the server consistently omits stream2 IDRs).
-	// Reset on RESET_GRAPHICS, when LC=2 successfully decodes, and whenever
-	// maybeRenegotiateCapabilities returns early due to no recent LC=2 activity
-	// (e.g. during a HW-decoder GOP-boundary stall) so a resumed burst gets
-	// fresh retries rather than inheriting the previous count.
-	auxDecoderNoIDRRetries int
-	// lc2PermanentlyDegraded is set when the server has not delivered a stream2
-	// IDR despite repeated keyframe requests and lc2EverDecoded is still false.
-	// Once set, LC=2 frames are silently skipped for the remainder of the session
-	// without arming the renegotiation timer — avoiding an endless reconnect loop.
-	// Cleared on RESET_GRAPHICS so a fresh AVC444 sequence gets a clean slate.
-	// Cleared in primeAuxDecoder on a stream2 IDR to allow late recovery.
-	lc2PermanentlyDegraded bool
-	// stream2EverSeen is set when a non-empty stream2 payload is observed inside
-	// an LC=0 packet.  VirtualBox VRDE never includes stream2 in LC=0 packets,
-	// so stream2EverSeen stays false for the whole session.  Windows does include
-	// stream2 in LC=0 IDRs, so stream2EverSeen becomes true as soon as the first
-	// LC=0 AVC444 packet arrives.  maybeRenegotiateCapabilities uses this to
-	// distinguish "server never sends stream2" (VirtualBox → permanent degrade)
-	// from "stream2 seen but aux decoder not yet primed" (Windows, Chrome just
-	// launched → transient, wait for IDR rather than logging a WARN).
-	// Reset on RESET_GRAPHICS since the server starts a fresh AVC444 sequence.
-	stream2EverSeen bool
-	// lastStream1IDR caches the most recent stream1 H.264 IDR NAL data in
-	// Annex B format.  When VideoToolbox stalls and the decoder falls back to
-	// software, this data is fed immediately to the new SW decoder so it can
-	// decode subsequent P-frames without waiting for the server to send a fresh
-	// IDR via ForceRefresh (which some servers, e.g. VirtualBox VRDE, ignore).
-	// Cleared on RESET_GRAPHICS to avoid feeding a stale IDR to a new pipeline.
-	lastStream1IDR []byte
-	// lastStream1IDRTime is the wall-clock time when the most recent stream1 IDR
-	// was cached, logged for diagnostics (e.g. how stale the priming IDR was).
-	// lastStream1IDRFrame is framesDecoded at the same instant, logged for diagnostics.
-	lastStream1IDRTime  time.Time
-	lastStream1IDRFrame uint32
 	// avc444Disabled, when true, limits the CAPS_ADVERTISE to v8.0 and v8.1
 	// (AVC420 only).  The server will never send AVC444/AVC444v2 frames, which
 	// avoids the LC=2 colour degradation seen with VirtualBox VRDE.
@@ -424,14 +341,12 @@ func NewGfxHandler(onBitmap func([]BitmapUpdate)) *GfxHandler {
 		zgfx:         newZgfxContext(),
 		rfx:          newRfxDecoder(),
 		progressive:  newRfxProgressiveDecoder(),
-		// h264dec2 starts nil; primeAuxDecoder creates it on the first stream2 IDR
-		// so it is always primed before decoding LC=2 P-frames.
-		onBitmap:   onBitmap,
-		decodeCh:   make(chan decodePkt, 1024),
-		ackCh:      make(chan []byte, 512),
-		doneCh:     make(chan struct{}),
-		loopDone:   make(chan struct{}),
-		watchdogCh: make(chan struct{}, 4),
+		onBitmap:     onBitmap,
+		decodeCh:     make(chan decodePkt, 1024),
+		ackCh:        make(chan []byte, 512),
+		doneCh:       make(chan struct{}),
+		loopDone:     make(chan struct{}),
+		watchdogCh:   make(chan struct{}, 4),
 	}
 	g.h264dec = newH264DecoderWithWatchdog(g.watchdogCh)
 	go g.decodeLoop()
@@ -447,20 +362,6 @@ const inputStallSilentThreshold = 7 * time.Second
 
 const localInputRecoveryGrace = 750 * time.Millisecond
 
-// auxDecoderBrokenTimeout is the maximum time we wait for an LC=0 stream2 IDR
-// to arrive and recreate the aux decoder (h264dec2) after it has been torn down.
-// If LC=2 frames keep arriving beyond this window without an LC=0 IDR, the RDPGFX
-// capabilities are re-advertised to force the server to issue RESET_GRAPHICS and
-// restart the video pipeline with a fresh LC=0 IDR for both streams.
-const auxDecoderBrokenTimeout = 10 * time.Second
-
-// auxDecoderMaxIDRRetries is the maximum number of ForceRefresh keyframe
-// requests sent while waiting for a stream2 IDR before giving up and
-// reconnecting.  Each attempt is spaced by auxDecoderBrokenTimeout (10 s).
-// Windows servers typically begin a new GOP every 30–60 s, so 5 attempts
-// (≤50 s) provides enough coverage for at least one natural IDR boundary.
-const auxDecoderMaxIDRRetries = 5
-
 // Close shuts down the GfxHandler's background goroutines.
 // Safe to call multiple times; subsequent calls are no-ops.
 //
@@ -472,7 +373,6 @@ func (g *GfxHandler) Close() {
 	g.closeOnce.Do(func() {
 		g.closed.Store(true)
 		g.stopInputWatchdog()
-		g.stopAuxDecoderBrokenTimer()
 		close(g.doneCh)
 	})
 }
@@ -564,117 +464,6 @@ func (g *GfxHandler) stopInputWatchdog() {
 	g.inputWatchdogMu.Unlock()
 }
 
-// startAuxDecoderBrokenTimer arms a one-shot timer.  If it fires before
-// stopAuxDecoderBrokenTimer cancels it, it signals watchdogCh so that
-// decodeLoop calls maybeRenegotiateCapabilities.
-// Idempotent: only the first call while h264dec2 is nil takes effect.
-func (g *GfxHandler) startAuxDecoderBrokenTimer() {
-	g.auxDecoderBrokenTimerMu.Lock()
-	defer g.auxDecoderBrokenTimerMu.Unlock()
-	if g.auxDecoderBrokenTimer == nil {
-		g.auxDecoderBrokenTimer = time.AfterFunc(auxDecoderBrokenTimeout, func() {
-			// Clear the pointer so startAuxDecoderBrokenTimer can re-arm
-			// the timer for subsequent retry attempts (e.g. after a
-			// ForceRefresh in case 2 of maybeRenegotiateCapabilities).
-			g.auxDecoderBrokenTimerMu.Lock()
-			g.auxDecoderBrokenTimer = nil
-			g.auxDecoderBrokenTimerMu.Unlock()
-			select {
-			case g.watchdogCh <- struct{}{}:
-			default:
-			}
-		})
-	}
-}
-
-func (g *GfxHandler) stopAuxDecoderBrokenTimer() {
-	g.auxDecoderBrokenTimerMu.Lock()
-	if g.auxDecoderBrokenTimer != nil {
-		g.auxDecoderBrokenTimer.Stop()
-		g.auxDecoderBrokenTimer = nil
-	}
-	g.auxDecoderBrokenTimerMu.Unlock()
-}
-
-// maybeRenegotiateCapabilities is called from decodeLoop when watchdogCh fires.
-// If h264dec2 has been nil since the timer was armed AND the server has been
-// actively sending LC=2 frames, we either reconnect (if LC=2 was previously
-// working) or degrade gracefully to LC=0 only (if LC=2 never worked this session).
-// Reconnecting mid-session when LC=2 never worked would just produce another
-// identical cycle, since the server appears to not include stream2 in LC=0 IDRs.
-func (g *GfxHandler) maybeRenegotiateCapabilities() {
-	if g.h264dec2 != nil {
-		return // aux decoder recovered while timer was in flight
-	}
-	if g.decoderBrokenNotified {
-		return // reconnect already in flight
-	}
-	if g.lc2PermanentlyDegraded {
-		return // already degraded to LC=0 only; buffered watchdog signals must not re-enter
-	}
-	// Only act when the server has recently been sending LC=2 frames —
-	// a genuinely idle server needs no intervention.
-	lastLC2NS := g.lastLC2RecvTime.Load()
-	if lastLC2NS == 0 || time.Since(time.Unix(0, lastLC2NS)) >= auxDecoderBrokenTimeout {
-		// No recent LC=2 activity (server idle, or HW-decoder GOP-boundary
-		// stall).  Reset the retry counter so that when LC=2 resumes the
-		// next burst gets fresh ForceRefresh attempts rather than inheriting
-		// a stale count from a previous burst.
-		g.auxDecoderNoIDRRetries = 0
-		return
-	}
-	if !g.stream2EverSeen {
-		// stream2 has never appeared in any LC=0 packet this session.  The server
-		// (e.g. VirtualBox VRDE) does not include stream2 in LC=0 IDRs and does
-		// not send standalone LC=2 IDR frames, so the aux decoder can never be
-		// primed.  Reconnecting would reproduce the same failure.  Degrade
-		// gracefully: LC=2 is silently skipped for the remainder of this session.
-		slog.Warn("H.264: server never sent stream2 in LC=0, LC=2 degraded to LC=0 only (no reconnect)")
-		g.lc2PermanentlyDegraded = true
-		return
-	}
-	if !g.lc2EverDecoded {
-		// stream2 has been seen in LC=0 packets (server supports LC=2), but
-		// the aux decoder has not yet produced a combined frame.  The server
-		// may be sending only P-frame stream2 data in LC=0 packets — no IDR
-		// means primeAuxDecoder can never initialise h264dec2.
-		//
-		// Send a ForceRefresh keyframe request on each attempt so the server
-		// hopefully includes a stream2 IDR in the next LC=0 IDR packet.
-		// Windows servers typically begin a new GOP every 30–60 s; with
-		// auxDecoderMaxIDRRetries=5 (×10 s = 50 s) we cover at least one
-		// natural boundary before falling back to a reconnect.
-		//
-		// The retry counter is reset when the early-return above fires (no
-		// recent LC=2 activity, e.g. HW-decoder stall), so resumed bursts
-		// always start from attempt 1.
-		g.auxDecoderNoIDRRetries++
-		if g.auxDecoderNoIDRRetries <= auxDecoderMaxIDRRetries {
-			slog.Debug("H.264: aux decoder not primed — requesting keyframe to get stream2 IDR",
-				"attempt", g.auxDecoderNoIDRRetries, "maxRetries", auxDecoderMaxIDRRetries)
-			g.lastKeyframeRequest = time.Time{} // allow immediate send
-			g.maybeRequestKeyframe()
-			return
-		}
-		// The server has not delivered a stream2 IDR despite repeated ForceRefresh
-		// requests and LC=2 has never decoded successfully this session.  Reconnecting
-		// reproduces the same failure because the server consistently omits stream2
-		// IDRs in LC=0 IDR packets.  Degrade gracefully to LC=0-only instead.
-		slog.Warn("H.264: aux decoder never primed despite keyframe request — degrading to LC=0 only (no reconnect)",
-			"retries", g.auxDecoderNoIDRRetries)
-		g.lc2PermanentlyDegraded = true
-		return
-	}
-	// The timer firing is itself the auxDecoderBrokenTimeout signal.  Do not
-	// gate on lastDecodedFrame: the main decoder (h264dec) may still be active
-	// and continuously updating lastDecodedFrame even while the aux decoder
-	// (h264dec2) is broken, which would prevent this function from ever
-	// triggering a reconnect and permanently lose LC=2 chroma enhancement.
-	slog.Debug("H.264: aux decoder absent, server sending LC=2 — triggering reconnect")
-	g.decoderBrokenNotified = true
-	g.fireDecoderBroken()
-}
-
 func (g *GfxHandler) fireDecoderBroken() {
 	if g.closed.Load() || g.onDecoderBroken == nil {
 		return
@@ -704,17 +493,6 @@ func (g *GfxHandler) fireKeyframeRequest() {
 func (g *GfxHandler) noteSuccessfulDecode() {
 	g.lastDecodedFrame.Store(time.Now().UnixNano())
 	g.noIDRSoftResetCount = 0
-	// A single clean decode resets the *consecutive* drop counter, but does NOT
-	// disarm swFallbackPrimed.  After a HW stall the SW decoder is primed with a
-	// stale cached IDR; the corruption it causes only manifests as the following
-	// P-frames diverge from the (missing) reference, so the very first frame can
-	// decode cleanly and then the picture rots into green/zero-chroma output.
-	// Clearing swFallbackPrimed here would permanently disable
-	// trackSWFallbackDroppedFrame's escalation and let that corruption persist.
-	// swFallbackPrimed is instead cleared only on a genuine fresh IDR resync
-	// (maybeCacheStream1IDR) or on RESET_GRAPHICS.
-	g.swFallbackDroppedCount = 0
-	g.swFallbackFirstDropTime = time.Time{}
 	g.stopInputWatchdog()
 }
 
@@ -1160,7 +938,6 @@ func (g *GfxHandler) decodeLoop() {
 			// new frame while the decoder had already been silent too long.
 			slog.Debug("H.264: watchdog triggered, checking decoder state")
 			g.maybeTriggerInputStall()
-			g.maybeRenegotiateCapabilities()
 			g.maybeNotifyDecoderBroken()
 		}
 	}
@@ -1170,10 +947,6 @@ func (g *GfxHandler) closeDecoders() {
 	if g.h264dec != nil {
 		g.h264dec.Close()
 		g.h264dec = nil
-	}
-	if g.h264dec2 != nil {
-		g.h264dec2.Close()
-		g.h264dec2 = nil
 	}
 }
 
@@ -1343,28 +1116,12 @@ func (g *GfxHandler) onResetGraphics(data []byte) {
 	g.softResetCount = 0
 	g.noIDRSoftResetCount = 0
 	g.decoderBrokenNotified = false
-	g.lc2EverDecoded = false
-	g.stream2EverSeen = false
-	g.auxDecoderNoIDRRetries = 0
-	g.lc2PermanentlyDegraded = false
 	g.lastKeyframeRequest = time.Time{}
-	g.lastStream1IDR = g.lastStream1IDR[:0]
-	g.lastStream1IDRTime = time.Time{}
-	g.lastStream1IDRFrame = 0
-	g.swFallbackPrimed = false
-	g.swFallbackDroppedCount = 0
-	g.swFallbackFirstDropTime = time.Time{}
 	g.lastDecodedFrame.Store(0)
 	g.stopInputWatchdog()
 	if g.h264dec != nil {
 		g.h264dec.Close()
 		g.h264dec = newH264DecoderWithWatchdog(g.watchdogCh)
-	}
-	if g.h264dec2 != nil {
-		g.h264dec2.Close()
-		// Keep h264dec2 nil; primeAuxDecoder will recreate it on the next stream2 IDR
-		// so the fresh decoder is always primed before receiving LC=2 P-frames.
-		g.h264dec2 = nil
 	}
 	g.avc444YPlane = avc444YPlane{}
 	g.avc444IDRYPlane = avc444YPlane{}

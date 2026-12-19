@@ -1453,7 +1453,7 @@ const keyframeWaitLimit = 900
 const keyframeWaitTimeout = 15 * time.Second
 
 // keyframeWaitTimeoutSW is the keyframe-wait wall-clock limit for detached SW
-// decoders (aux decoder h264dec2, no watchdog channel).  These decoders do not
+// secondary software decoders without a watchdog channel. These decoders do not
 // have an external timer to terminate the wait, so we attempt error-concealment
 // sooner and let the caller tear down and recreate the decoder on the next IDR.
 const keyframeWaitTimeoutSW = 5 * time.Second
@@ -1803,7 +1803,7 @@ func newH264DecoderInternal(watchdogCh chan<- struct{}, forceSW bool, kfWaitTime
 			// Main decoder switching from VideoToolbox to FFmpeg after a stall.
 			slog.Debug("H.264: using software decoding (SW fallback)")
 		} else {
-			// Aux decoder (h264dec2) or initial SW-only decoder — always pure SW.
+			// Software-only decoder without a watchdog.
 			slog.Debug("H.264: using software decoding")
 		}
 		// Limit the decoded picture buffer to 1 reference frame so each frame
@@ -1842,7 +1842,7 @@ func newH264DecoderInternal(watchdogCh chan<- struct{}, forceSW bool, kfWaitTime
 	// when the server sends no frames after a soft reset (e.g. static screen
 	// or ForceRefresh ignored by the server).  If an IDR arrives first,
 	// Decode() cancels the timer.  Decoders without a watchdog channel
-	// (e.g. h264dec2) are not armed here — they are managed separately.
+	// are not armed here — they are managed by their caller.
 	if watchdogCh != nil {
 		d.kfWaitTimer = time.AfterFunc(kfWaitTimeout, func() {
 			d.timerBrokenReason.Store(int32(rdpgfx.H264BrokenReasonNoIDR))
@@ -2016,7 +2016,7 @@ func (d *ffmpegDecoder) Decode(h264Data []byte) (*rdpgfx.H264Frame, error) {
 			}
 			kfTimeout := d.kfWaitTimeoutVal // use per-decoder limit (HW: 15 s, SW fallback: 8 s)
 			if !d.useHW && d.watchdogCh == nil {
-				// Detached aux SW decoder (h264dec2): shorter wait so it is
+				// Detached software decoder: shorter wait so it is
 				// torn down and recreated quickly on the next stream2 IDR.
 				kfTimeout = keyframeWaitTimeoutSW // 5 s
 			}

@@ -59,9 +59,3 @@ func ScanH264Packet(data []byte) ScanResult {
 	}
 	return r
 }
-
-// h264PacketHasIDR reports whether an Annex B H.264 packet contains an IDR
-// (keyframe) NAL unit.
-func h264PacketHasIDR(data []byte) bool {
-	return ScanH264Packet(data).HasKeyFrame
-}
