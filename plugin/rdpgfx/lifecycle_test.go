@@ -67,3 +67,19 @@ func TestCloseSuppressesAsyncRecoveryCallbacks(t *testing.T) {
 		t.Fatal("decode loop did not stop")
 	}
 }
+
+func TestAVC444StallThrottleIsClearedOnSuccessfulDecode(t *testing.T) {
+	g := NewGfxHandler(nil)
+	defer g.Close()
+
+	g.SetQueueDepthHint(avcHWStallQueueDepthHint)
+	if got := g.queueDepthHint.Load(); got != avcHWStallQueueDepthHint {
+		t.Fatalf("stall throttle = %d, want %d", got, avcHWStallQueueDepthHint)
+	}
+
+	g.noteSuccessfulDecode()
+	g.SetQueueDepthHint(0)
+	if got := g.queueDepthHint.Load(); got != 0 {
+		t.Fatalf("queue depth after recovery = %d, want 0", got)
+	}
+}

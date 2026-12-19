@@ -200,12 +200,17 @@ const avc444YStaleness = 500 * time.Millisecond
 
 // avcHWStallQueueDepthHint is the queueDepth value reported in
 // FRAME_ACKNOWLEDGE PDUs while the HW decoder is stalling (Y cache stale).
-// Reporting a depth of 10 signals to the Windows RDP server that the client's
-// decode backlog is growing, prompting it to reduce encoding quality and
-// bitrate.  This reduces the stream of LC=2 frames that accumulate during a
-// VideoToolbox null-frame period and gives VT more headroom to flush its
-// pipeline.  The hint is cleared when the Y cache is refreshed (stall over).
-const avcHWStallQueueDepthHint uint32 = 10
+// Reporting a large depth signals to the Windows RDP server that the client's
+// decode backlog is growing, prompting it to reduce both encoding quality and
+// frame rate.  100 is the upper end of the normal throttling range and is
+// intentionally aggressive: VideoToolbox starts stalling when AVC444's main
+// stream continues to arrive at the full 30 fps rate.  The hint is cleared as
+// soon as the next main-stream frame is decoded successfully.
+const avcHWStallQueueDepthHint uint32 = 100
+
+func (g *GfxHandler) throttleAVC444() {
+	g.SetQueueDepthHint(avcHWStallQueueDepthHint)
+}
 
 // isH264Keyframe returns true when data contains an IDR NAL unit (type 5),
 // which marks the start of a new GOP (key frame).  The scan handles both
@@ -432,6 +437,7 @@ func (g *GfxHandler) decodeAVC444(data []byte, destX, destY, destW, destH int) (
 	}
 	if frame == nil {
 		if i420out == nil {
+			g.throttleAVC444()
 			g.maybeRequestKeyframe()
 			g.maybeNotifyDecoderBroken()
 			return nil, nil, false
@@ -446,6 +452,7 @@ func (g *GfxHandler) decodeAVC444(data []byte, destX, destY, destW, destH int) (
 		frame = &H264Frame{Data: bgra, Width: i420out.Width, Height: i420out.Height}
 	}
 	if frame.Dropped {
+		g.throttleAVC444()
 		slog.Debug("RDPGFX: AVC444 frame intentionally dropped (zero-fill)")
 		g.trackSWFallbackDroppedFrame()
 		g.requestKeyframe()
@@ -486,6 +493,7 @@ func (g *GfxHandler) decodeAVC444(data []byte, destX, destY, destW, destH int) (
 			"destW", destW, "destH", destH, "h264Len", len(stream1.h264Data))
 	}
 	g.noteSuccessfulDecode()
+	g.SetQueueDepthHint(0)
 	decoded, pooled := cropBGRA(frame.Data, frame.Width, frame.Height, destW, destH)
 
 	return decoded, stream1.regions, pooled
@@ -697,11 +705,13 @@ func (g *GfxHandler) decodeAVC444WithI420(data []byte, destX, destY, destW, dest
 	// I420 fast path: frame is nil but i420 is non-nil — decoder produced output
 	// via the direct NV12/YUV420P copy path.  Still counts as a successful decode.
 	if frame == nil && i420 == nil {
+		g.throttleAVC444()
 		g.maybeRequestKeyframe()
 		g.maybeNotifyDecoderBroken()
 		return
 	}
 	if frame != nil && frame.Dropped {
+		g.throttleAVC444()
 		slog.Debug("RDPGFX: AVC444 (WithI420) frame intentionally dropped (zero-fill)")
 		g.trackSWFallbackDroppedFrame()
 		g.requestKeyframe()
@@ -711,6 +721,7 @@ func (g *GfxHandler) decodeAVC444WithI420(data []byte, destX, destY, destW, dest
 		return
 	}
 	g.noteSuccessfulDecode()
+	g.SetQueueDepthHint(0)
 	if frame != nil {
 		if slog.Default().Enabled(nil, slog.LevelDebug) {
 			slog.Debug("RDPGFX: AVC444 decoded (WithI420)", "frameW", frame.Width, "frameH", frame.Height,
@@ -805,12 +816,14 @@ func (g *GfxHandler) decodeAVC444WithNV12(data []byte, destX, destY, destW, dest
 		g.primeAuxDecoder(stream2.h264Data)
 	}
 	if frame == nil && nv12 == nil {
+		g.throttleAVC444()
 		g.maybeRequestKeyframe()
 		g.maybeNotifyDecoderBroken()
 		slog.Debug("RDPGFX: H.264 decode returned nil frame/nv12 (buffering?)")
 		return
 	}
 	if frame != nil && frame.Dropped {
+		g.throttleAVC444()
 		slog.Debug("RDPGFX: AVC444 (WithNV12) frame intentionally dropped (zero-fill)")
 		g.trackSWFallbackDroppedFrame()
 		g.requestKeyframe()
@@ -820,6 +833,7 @@ func (g *GfxHandler) decodeAVC444WithNV12(data []byte, destX, destY, destW, dest
 		return
 	}
 	g.noteSuccessfulDecode()
+	g.SetQueueDepthHint(0)
 	if frame != nil {
 		if slog.Default().Enabled(nil, slog.LevelDebug) {
 			slog.Debug("RDPGFX: AVC444 decoded (WithNV12)", "frameW", frame.Width, "frameH", frame.Height,
@@ -1645,7 +1659,7 @@ func (g *GfxHandler) decodeAVC444LC2(stream2 *avc420Stream, destW, destH int) (d
 		// accumulate during VideoToolbox null-frame periods and gives VT more
 		// headroom to flush its pipeline.  The hint is cleared in
 		// updateAVC444YCache when the HW decoder resumes real-frame output.
-		g.SetQueueDepthHint(avcHWStallQueueDepthHint)
+		g.throttleAVC444()
 		// During a VideoToolbox stall h264dec.NeedsKeyframe() is false (the
 		// decoder has not been reset) so maybeRequestKeyframe() returns early.
 		// Request a keyframe directly here, reusing the shared rate-limiter, so
