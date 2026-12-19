@@ -279,6 +279,7 @@ func (g *GfxHandler) decodeAVC420(data []byte, destX, destY, destW, destH int) (
 	if g.h264dec == nil {
 		return nil, nil, false
 	}
+	g.restoreHWBeforeNextFrame()
 	if parseErr != nil {
 		slog.Warn("RDPGFX: AVC420 parse error", "err", parseErr)
 		return nil, nil, false
@@ -354,6 +355,7 @@ func (g *GfxHandler) decodeAVC444(data []byte, destX, destY, destW, destH int) (
 	if g.h264dec == nil {
 		return nil, nil, false
 	}
+	g.restoreHWBeforeNextFrame()
 	if parseErr != nil {
 		slog.Warn("RDPGFX: AVC444 parse error", "err", parseErr)
 		return nil, nil, false
@@ -520,6 +522,7 @@ func (g *GfxHandler) decodeAVC420WithI420(data []byte, destX, destY, destW, dest
 	if g.h264dec == nil || len(stream.h264Data) == 0 {
 		return
 	}
+	g.restoreHWBeforeNextFrame()
 	if isH264Keyframe(stream.h264Data) {
 		g.maybeCacheStream1IDR(stream.h264Data)
 	}
@@ -593,6 +596,7 @@ func (g *GfxHandler) decodeAVC420WithNV12(data []byte, destX, destY, destW, dest
 	if g.h264dec == nil || len(stream.h264Data) == 0 {
 		return
 	}
+	g.restoreHWBeforeNextFrame()
 	if isKF {
 		g.maybeCacheStream1IDR(stream.h264Data)
 	}
@@ -670,6 +674,7 @@ func (g *GfxHandler) decodeAVC444WithI420(data []byte, destX, destY, destW, dest
 	if g.h264dec == nil || stream1 == nil || len(stream1.h264Data) == 0 {
 		return
 	}
+	g.restoreHWBeforeNextFrame()
 	if isKF {
 		g.maybeCacheStream1IDR(stream1.h264Data)
 	}
@@ -761,6 +766,7 @@ func (g *GfxHandler) decodeAVC444WithNV12(data []byte, destX, destY, destW, dest
 	if g.h264dec == nil || stream1 == nil || len(stream1.h264Data) == 0 {
 		return
 	}
+	g.restoreHWBeforeNextFrame()
 	if isKF {
 		g.maybeCacheStream1IDR(stream1.h264Data)
 	}
@@ -1924,6 +1930,62 @@ func (g *GfxHandler) requestKeyframe() {
 	g.fireKeyframeRequest()
 }
 
+func (g *GfxHandler) switchToSWFallback() bool {
+	software := newH264DecoderSWWithWatchdog(g.watchdogCh)
+	if software == nil {
+		return false
+	}
+	primed, err := software.Decode(g.lastStream1IDR)
+	if err != nil {
+		software.Close()
+		slog.Warn("H.264: failed to prime software fallback", "err", err)
+		return false
+	}
+	if g.h264dec != nil {
+		g.h264dec.Close()
+	}
+	g.h264dec = software
+	g.usingSWFallback = true
+	g.swFallbackPrimed = true
+	g.swFallbackDroppedCount = 0
+	g.swFallbackFirstDropTime = time.Time{}
+	g.decoderBrokenNotified = false
+	g.SetQueueDepthHint(avcHWStallQueueDepthHint)
+	slog.Info("H.264: VideoToolbox stalled, continuing with software decoder until next IDR",
+		"idrAge", time.Since(g.lastStream1IDRTime).Round(time.Millisecond),
+		"primedFrame", primed != nil)
+	return true
+}
+
+func (g *GfxHandler) restoreHWDecoder() {
+	if !g.usingSWFallback || g.swFallbackPrimed || len(g.lastStream1IDR) == 0 {
+		return
+	}
+	hardware := newH264DecoderWithWatchdog(g.watchdogCh)
+	if hardware == nil {
+		return
+	}
+	if _, err := hardware.Decode(g.lastStream1IDR); err != nil {
+		hardware.Close()
+		slog.Debug("H.264: failed to restore hardware decoder", "err", err)
+		return
+	}
+	if g.h264dec != nil {
+		g.h264dec.Close()
+	}
+	g.h264dec = hardware
+	g.usingSWFallback = false
+	g.swFallbackDroppedCount = 0
+	g.swFallbackFirstDropTime = time.Time{}
+	slog.Info("H.264: restored VideoToolbox after fresh IDR")
+}
+
+func (g *GfxHandler) restoreHWBeforeNextFrame() {
+	if g.usingSWFallback && !g.swFallbackPrimed {
+		g.restoreHWDecoder()
+	}
+}
+
 // maybeRequestKeyframe sends a keyframe request to the server when either
 // decoder needs a fresh IDR.  Requests are rate-limited to once per 2 seconds
 // so that repeated nil-frame callbacks (e.g. while waiting for the IDR) don't
@@ -1988,13 +2050,22 @@ func (g *GfxHandler) maybeNotifyDecoderBroken() {
 	}
 	reason := g.h264dec.BrokenReason()
 	if reason == H264BrokenReasonHWStall {
-		// Recreating VideoToolbox in the same RDP graphics stream cannot resume
-		// without an IDR. Windows keeps sending P-frames and ForceRefresh does
-		// not reliably produce a new AVC444 stream1 IDR, so the existing soft
-		// reset waits until its full timeout with a frozen picture. Preserve
-		// hardware decoding performance by starting a fresh RDP graphics
-		// pipeline immediately; its initial IDR lets VideoToolbox resume.
-		slog.Debug("H.264: escalating VideoToolbox stall directly to reconnect")
+		// Keep VideoToolbox as the normal decoder, but bridge the stall with a
+		// temporary software decoder. A fresh VideoToolbox context cannot
+		// resume from P-frames without an IDR, while FFmpeg software decoding
+		// can be primed with the last cached IDR. The hardware decoder is
+		// restored automatically when the server's next natural IDR arrives.
+		if len(g.lastStream1IDR) == 0 {
+			slog.Debug("H.264: VideoToolbox stalled without cached IDR, reconnecting")
+			g.decoderBrokenNotified = true
+			g.fireDecoderBroken()
+			return
+		}
+		if g.switchToSWFallback() {
+			g.lastKeyframeRequest = time.Time{}
+			g.maybeRequestKeyframe()
+			return
+		}
 		g.decoderBrokenNotified = true
 		g.fireDecoderBroken()
 		return
@@ -2092,7 +2163,7 @@ func (g *GfxHandler) maybeNotifyDecoderBroken() {
 // maybeRequestKeyframe keeps asking the server for a fresh IDR; only when the
 // server fails to heal within the timeout do we fall back to a full reconnect.
 const swFallbackDropLimit = 3
-const swFallbackResyncTimeout = 2 * time.Second
+const swFallbackResyncTimeout = 30 * time.Second
 
 // trackSWFallbackDroppedFrame counts a dropped frame after a SW fallback IDR
 // prime.  When corruption from a stale prime persists past swFallbackDropLimit
